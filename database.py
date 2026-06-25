@@ -1,130 +1,157 @@
-from pymongo import MongoClient, ASCENDING, DESCENDING
-from datetime import datetime
-import os
-from dotenv import load_dotenv
+"""SQLite persistence for the AI Council.
 
-# Load environment variables
-load_dotenv()
+Replaces the former MongoDB layer — single file, no server, standard library.
+Stores per-model persona prompts (overrides on top of models_config defaults)
+and discussion history. JSON columns hold the semi-structured bits
+(active_models list, per-round responses).
+"""
+
+import json
+import os
+import sqlite3
+import threading
+from datetime import datetime, timezone
+
+DB_PATH = os.getenv("DATABASE_PATH", os.path.join(os.path.dirname(__file__), "ai_council.db"))
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
 
 class Database:
-    def __init__(self):
-        # Get MongoDB connection string from environment variable
-        mongo_uri = os.getenv('MONGODB_URI', 'mongodb://localhost:27017/')
-        self.client = MongoClient(mongo_uri)
-        self.db = self.client['ai_council']
-        
-        # Initialize collections
-        self.ai_models = self.db['ai_models']
-        self.discussions = self.db['discussions']
-        self.user_contributions = self.db['user_contributions']
-        self.system_settings = self.db['system_settings']
-        
-        # Create indexes
-        self._create_indexes()
-    
-    def _create_indexes(self):
-        # AI Models indexes
-        self.ai_models.create_index('model_id', unique=True)
-        self.ai_models.create_index('is_active')
-        
-        # Discussions indexes
-        self.discussions.create_index('discussion_id', unique=True)
-        self.discussions.create_index('status')
-        self.discussions.create_index('created_at')
-        self.discussions.create_index('active_models')
-        
-        # User Contributions indexes
-        self.user_contributions.create_index('discussion_id')
-        self.user_contributions.create_index('timestamp')
-        self.user_contributions.create_index('round_number')
-        
-        # System Settings indexes
-        self.system_settings.create_index('key', unique=True)
-    
-    # AI Models operations
-    def get_all_models(self):
-        return list(self.ai_models.find())
-    
-    def get_active_models(self):
-        return list(self.ai_models.find({'is_active': True}))
-    
-    def get_model(self, model_id):
-        return self.ai_models.find_one({'model_id': model_id})
-    
-    def update_model(self, model_id, update_data):
-        update_data['updated_at'] = datetime.utcnow()
-        if 'created_at' not in update_data:
-            update_data['created_at'] = datetime.utcnow()
-        return self.ai_models.update_one(
-            {'model_id': model_id},
-            {'$set': update_data},
-            upsert=True
-        )
-    
-    def toggle_model_active(self, model_id, is_active):
-        return self.ai_models.update_one(
-            {'model_id': model_id},
-            {'$set': {'is_active': is_active, 'updated_at': datetime.utcnow()}}
-        )
-    
-    # Discussions operations
-    def create_discussion(self, discussion_data):
-        discussion_data['created_at'] = datetime.utcnow()
-        discussion_data['updated_at'] = datetime.utcnow()
-        discussion_data['status'] = 'in_progress'
-        discussion_data['results'] = []
-        result = self.discussions.insert_one(discussion_data)
-        return str(result.inserted_id)
-    
-    def get_discussion(self, discussion_id):
-        return self.discussions.find_one({'discussion_id': discussion_id})
-    
-    def update_discussion_status(self, discussion_id, status):
-        return self.discussions.update_one(
-            {'discussion_id': discussion_id},
-            {'$set': {'status': status}}
-        )
-    
-    def add_discussion_round(self, discussion_id, round_data):
-        round_data['timestamp'] = datetime.utcnow()
-        return self.discussions.update_one(
-            {'discussion_id': discussion_id},
-            {
-                '$push': {'results': round_data},
-                '$set': {'metadata.last_activity': datetime.utcnow()}
-            }
-        )
-    
-    def get_all_discussions(self):
-        return list(self.discussions.find().sort('created_at', DESCENDING))
-    
-    # User Contributions operations
-    def add_user_contribution(self, contribution_data):
-        contribution_data['timestamp'] = datetime.utcnow()
-        return self.user_contributions.insert_one(contribution_data)
-    
-    def get_discussion_contributions(self, discussion_id):
-        return list(self.user_contributions.find(
-            {'discussion_id': discussion_id}
-        ).sort('timestamp', ASCENDING))
-    
-    # System Settings operations
-    def get_setting(self, key):
-        setting = self.system_settings.find_one({'key': key})
-        return setting['value'] if setting else None
-    
-    def update_setting(self, key, value, description=None):
-        update_data = {
-            'value': value,
-            'updated_at': datetime.utcnow()
-        }
-        if description:
-            update_data['description'] = description
-        return self.system_settings.update_one(
-            {'key': key},
-            {'$set': update_data},
-            upsert=True
-        )
+    def __init__(self, path=DB_PATH):
+        self._lock = threading.Lock()
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._create_tables()
 
-# Create a global database instance
-db = Database() 
+    def _create_tables(self):
+        with self._lock, self.conn:
+            self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS models (
+                    name          TEXT PRIMARY KEY,
+                    provider      TEXT,
+                    model_id      TEXT,
+                    avatar        TEXT,
+                    system_prompt TEXT,
+                    is_active     INTEGER DEFAULT 1,
+                    updated_at    TEXT
+                );
+                CREATE TABLE IF NOT EXISTS discussions (
+                    discussion_id TEXT PRIMARY KEY,
+                    topic         TEXT,
+                    active_models TEXT,   -- JSON list
+                    results       TEXT,   -- JSON list of {name: response}
+                    status        TEXT,
+                    created_at    TEXT,
+                    updated_at    TEXT
+                );
+                """
+            )
+
+    # --- models ------------------------------------------------------------
+    def get_all_models(self):
+        rows = self.conn.execute("SELECT * FROM models").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_model(self, name):
+        row = self.conn.execute("SELECT * FROM models WHERE name = ?", (name,)).fetchone()
+        return dict(row) if row else None
+
+    def upsert_model(self, name, fields):
+        existing = self.get_model(name) or {}
+        merged = {**existing, **fields, "name": name, "updated_at": _now()}
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO models (name, provider, model_id, avatar, system_prompt, is_active, updated_at)
+                VALUES (:name, :provider, :model_id, :avatar, :system_prompt, :is_active, :updated_at)
+                ON CONFLICT(name) DO UPDATE SET
+                    provider=excluded.provider,
+                    model_id=excluded.model_id,
+                    avatar=excluded.avatar,
+                    system_prompt=excluded.system_prompt,
+                    is_active=excluded.is_active,
+                    updated_at=excluded.updated_at
+                """,
+                {
+                    "name": name,
+                    "provider": merged.get("provider"),
+                    "model_id": merged.get("model_id"),
+                    "avatar": merged.get("avatar"),
+                    "system_prompt": merged.get("system_prompt"),
+                    "is_active": int(merged.get("is_active", 1)),
+                    "updated_at": merged["updated_at"],
+                },
+            )
+
+    def set_prompt(self, name, prompt):
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE models SET system_prompt = ?, updated_at = ? WHERE name = ?",
+                (prompt, _now(), name),
+            )
+
+    def get_prompts(self):
+        return {r["name"]: r["system_prompt"] for r in self.get_all_models()}
+
+    # --- discussions -------------------------------------------------------
+    def create_discussion(self, discussion_id, topic, active_models):
+        now = _now()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO discussions (discussion_id, topic, active_models, results, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (discussion_id, topic, json.dumps(active_models), json.dumps([]),
+                 "in_progress", now, now),
+            )
+
+    def get_discussion(self, discussion_id):
+        row = self.conn.execute(
+            "SELECT * FROM discussions WHERE discussion_id = ?", (discussion_id,)
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["active_models"] = json.loads(d["active_models"])
+        d["results"] = json.loads(d["results"])
+        return d
+
+    def get_all_discussions(self):
+        rows = self.conn.execute(
+            "SELECT * FROM discussions ORDER BY created_at DESC"
+        ).fetchall()
+        out = []
+        for row in rows:
+            d = dict(row)
+            d["active_models"] = json.loads(d["active_models"])
+            d["results"] = json.loads(d["results"])
+            out.append(d)
+        return out
+
+    def add_round(self, discussion_id, responses):
+        """Append one round ({name: response}) to a discussion's results."""
+        discussion = self.get_discussion(discussion_id)
+        if not discussion:
+            return
+        results = discussion["results"] + [responses]
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE discussions SET results = ?, updated_at = ? WHERE discussion_id = ?",
+                (json.dumps(results), _now(), discussion_id),
+            )
+
+    def update_status(self, discussion_id, status):
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE discussions SET status = ?, updated_at = ? WHERE discussion_id = ?",
+                (status, _now(), discussion_id),
+            )
+
+
+# Global database instance
+db = Database()

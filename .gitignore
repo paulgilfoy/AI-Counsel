@@ -168,3 +168,7 @@ cython_debug/
 #.idea/
 /.cursor
 .cursor/scratchpad.md
+
+# SQLite database (created at runtime)
+ai_council.db
+*.db
